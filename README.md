@@ -91,7 +91,7 @@ dcc32 -B -GD -Usrc -UWin32/Debug LanFileTransfer.dpr
 ```
 
 3. 输出为工程目录下的 `LanFileTransfer.exe`，工程自带 `LanFileTransfer.res`（含图标），无需 brcc32。
-4. V0.7 实测：`8437 lines, 0 Errors, 0 Warnings`（少量无害 Hint）。
+4. V0.7 实测：`0 Errors, 0 Warnings`（少量无害 Hint）。
 
 ---
 
