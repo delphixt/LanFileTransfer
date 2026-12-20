@@ -20,6 +20,7 @@ object TToastForm: TToastForm
     Align = alClient
     BevelOuter = bvNone
     Color = 3156518
+    Enabled = False
     ParentBackground = False
     TabOrder = 0
     object lblInfo: TLabel
@@ -95,6 +96,23 @@ object TToastForm: TToastForm
       Font.Height = -16
       Font.Name = 'Microsoft YaHei UI'
       Font.Style = [fsBold]
+      ParentFont = False
+    end
+    object lblDismiss: TLabel
+      Left = 18
+      Top = 72
+      Width = 384
+      Height = 16
+      AutoSize = False
+      Alignment = taCenter
+      Transparent = True
+      Visible = False
+      Caption = #28857#20987#25552#31034#20851#38381
+      Font.Charset = DEFAULT_CHARSET
+      Font.Color = 8421504
+      Font.Height = -11
+      Font.Name = 'Microsoft YaHei UI'
+      Font.Style = []
       ParentFont = False
     end
   end

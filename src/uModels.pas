@@ -16,7 +16,7 @@ uses
 const
   { 版本与协议常量 }
   APP_NAME       = '网驿 · 局域网高速加密传输工具';
-  APP_VERSION    = 'V0.7';
+  APP_VERSION    = 'V0.8';
   PROTO_VERSION  = '1.0';
   DEF_TCP_PORT   = 7878;   // 原生 TCP 协议端口
   DEF_WEB_PORT   = 8090;   // 网页桥接端口（HTTP）
@@ -57,6 +57,7 @@ type
     StartTime: TDateTime;
     EndTime: TDateTime;
     SessionId: string;        // 所属会话
+    RunSeq: Int64;            // 所属发送批次序号（进度只统计当前批次，避免旧任务干扰）
     Encrypted: Boolean;       // 本次是否加密
     SpeedSamples: array[0..SPEED_WINDOW-1] of Double; // 滑动窗口
     SamplePos: Integer;
@@ -136,6 +137,8 @@ type
     HostHistory: string;      // 历史接收端地址（'|' 分隔，最近在前）
     SendLimitKB: Integer;     // 发送限速 KB/s，0 = 不限速
     RecvLimitKB: Integer;     // 接收限速 KB/s，0 = 不限速
+    TaskbarProgress: Boolean; // 任务栏图标显示传输进度
+    DonePromptMode: Integer;  // 完成任务提示：0=Toast 常驻轻提示，1=弹窗(MessageBox)
     function Validate(out AErr: string): Boolean;
   end;
 
@@ -147,6 +150,9 @@ function GSendLock: TCriticalSection;
 function GSendItems: TObjectList<TSendItem>;
 function GRecvLock: TCriticalSection;
 function GRecvSessions: TObjectList<TRecvSession>;
+{ 批次序号：每次启动发送任务递增，条目在开始发送时打上当前序号 }
+function GSendRunSeq: Int64;
+procedure NextSendRun;
 
 { 接收条目（接收端目录树的数据源） }
 function RecvEntryKey(const ASess, ARel: string): string;
@@ -184,6 +190,7 @@ uses
 var
   FSendLock: TCriticalSection = nil;
   FSendItems: TObjectList<TSendItem> = nil;
+  FSendRunSeq: Int64 = 0;
   FRecvLock: TCriticalSection = nil;
   FRecvSessions: TObjectList<TRecvSession> = nil;
   GRecvEntryList: TObjectList<TRecvEntry> = nil;
@@ -203,6 +210,16 @@ begin
   if FSendItems = nil then
     FSendItems := TObjectList<TSendItem>.Create(True);
   Result := FSendItems;
+end;
+
+function GSendRunSeq: Int64;
+begin
+  Result := FSendRunSeq;
+end;
+
+procedure NextSendRun;
+begin
+  Inc(FSendRunSeq);
 end;
 
 function GRecvLock: TCriticalSection;
@@ -234,6 +251,7 @@ begin
   else
     Size := TFile.GetSize(AFullPath);
   State := istPending;
+  RunSeq := 0;
   Verifying := False;
   Hashing := False;
   VerifyDone := 0;
@@ -493,6 +511,10 @@ begin
     GSettings.HostHistory := Ini.ReadString('Net', 'HostHistory', '');
     GSettings.SendLimitKB := Ini.ReadInteger('Transfer', 'SendLimitKB', 0);
     GSettings.RecvLimitKB := Ini.ReadInteger('Transfer', 'RecvLimitKB', 0);
+    GSettings.TaskbarProgress := Ini.ReadBool('UI', 'TaskbarProgress', True);
+    GSettings.DonePromptMode  := Ini.ReadInteger('UI', 'DonePromptMode', 0);
+    if (GSettings.DonePromptMode < 0) or (GSettings.DonePromptMode > 1) then
+      GSettings.DonePromptMode := 0;
   finally
     Ini.Free;
   end;
@@ -518,6 +540,8 @@ begin
     Ini.WriteString('Net', 'HostHistory', GSettings.HostHistory);
     Ini.WriteInteger('Transfer', 'SendLimitKB', GSettings.SendLimitKB);
     Ini.WriteInteger('Transfer', 'RecvLimitKB', GSettings.RecvLimitKB);
+    Ini.WriteBool('UI', 'TaskbarProgress', GSettings.TaskbarProgress);
+    Ini.WriteInteger('UI', 'DonePromptMode', GSettings.DonePromptMode);
   finally
     Ini.Free;
   end;

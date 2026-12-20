@@ -1,6 +1,6 @@
 ﻿program LanFileTransfer;
 
-{ 网驿 · 局域网高速加密传输工具（V0.7）
+{ 网驿 · 局域网高速加密传输工具（V0.8）
   Embarcadero Delphi 13.2 (Studio 37.0)
   发送端 + 接收端 + 断点续传 + AES-GCM 加密 + 网页端(Web Bridge)
   全部可视化控件均在 DFM 设计期布置，代码中不创建任何 UI 控件。
@@ -20,7 +20,8 @@ uses
   uReceiver in 'src\uReceiver.pas',
   uSender in 'src\uSender.pas',
   uWebBridge in 'src\uWebBridge.pas',
-  uToast in 'src\uToast.pas';
+  uToast in 'src\uToast.pas',
+  uTaskbarProgress in 'src\uTaskbarProgress.pas';
 
 {$R *.res}
 

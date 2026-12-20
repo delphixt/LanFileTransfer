@@ -51,9 +51,9 @@
         <Manifest_File>$(BDS)\bin\default_app.manifest</Manifest_File>
         <VerInfo_Locale>2052</VerInfo_Locale>
         <VerInfo_IncludeVerInfo>true</VerInfo_IncludeVerInfo>
-        <VerInfo_Keys>CompanyName=;FileDescription=网驿 · 局域网高速加密传输工具;FileVersion=0.7.0.0;InternalName=LanFileTransfer;LegalCopyright=;LegalTrademarks=;OriginalFilename=LanFileTransfer.exe;ProductName=网驿 · 局域网高速加密传输工具;ProductVersion=0.7.0.0;Comments=</VerInfo_Keys>
+        <VerInfo_Keys>CompanyName=;FileDescription=网驿 · 局域网高速加密传输工具;FileVersion=0.8.0.0;InternalName=LanFileTransfer;LegalCopyright=;LegalTrademarks=;OriginalFilename=LanFileTransfer.exe;ProductName=网驿 · 局域网高速加密传输工具;ProductVersion=0.8.0.0;Comments=</VerInfo_Keys>
         <VerInfo_MajorVer>0</VerInfo_MajorVer>
-        <VerInfo_MinorVer>6</VerInfo_MinorVer>
+        <VerInfo_MinorVer>8</VerInfo_MinorVer>
         <VerInfo_Release>0</VerInfo_Release>
         <VerInfo_Build>0</VerInfo_Build>
         <Icon_MainIcon>LanFileTransfer.ico</Icon_MainIcon>

@@ -295,6 +295,10 @@ var
   Hdr: TJSONObject;
   Frame: TRecvFrame;
 begin
+  { V0.8.1：每次建立连接都用新会话号。连接失败/握手被拒/传输失败重连时，
+    旧会话号若复用，接收端会为同一 session 反复建会话，界面出现一堆重名
+    "会话1"。TaskId 保持不变，断点续传仍按 TaskId 聚合，不受影响。 }
+  FSessionId := NewSessionId;
   Hdr := JsonNew;
   JsonPutStr(Hdr, 'cmd', CMD_HELLO);
   JsonPutStr(Hdr, 'ver', PROTO_VERSION);
@@ -359,6 +363,7 @@ begin
   try
     It.SessionId := FSessionId;
     It.Encrypted := FEncrypted;
+    It.RunSeq := GSendRunSeq;
     It.StartTime := Now;
     It.State := istSending;
     It.BytesDone := 0;
@@ -853,6 +858,7 @@ begin
       GSendLock.Leave;
     end;
     if N = 0 then Exit;
+    NextSendRun;  // 新批次序号；UI 只统计本批次，旧任务不再影响新任务进度
     FRunning := True;
   finally
     RunLock.Leave;

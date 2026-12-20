@@ -30,3 +30,4 @@ backup/
 tmp_*/
 _tmp*/
 src/__removed_aboutform/
+*.miora

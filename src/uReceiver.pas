@@ -207,6 +207,9 @@ var
   ThrottleBytes: Int64;
   ThrottleWait: Integer;
   VerifyProc: THashProgressProc;
+  { V0.8.3：失败空会话去重合并用 }
+  Dup, Other: TRecvSession;
+  MarkRemove: Boolean;
 begin
   Key := nil;
   FS := nil;
@@ -285,6 +288,9 @@ begin
             JsonPutStr(Hdr, 'msg', '密码校验失败：两端密码不一致');
             WriteCtrlFrame(IO, Hdr);
             Hdr.Free;
+            { V0.8.3：记录明确失败原因，供 finally 决定是否保留"失败摘要"会话 }
+            Sess.LastError := '密码校验失败：两端密码不一致';
+            Sess.FailedCount := 1;
             SessionLog(Sess, 'HELLO', '失败', '', 0, '', Encrypted, '', '', '',
               '', '密码校验失败', llError);
             AContext.Connection.Disconnect;
@@ -303,6 +309,9 @@ begin
         JsonPutStr(Hdr, 'msg', '接收端未设置传输密码，无法加密传输');
         WriteCtrlFrame(IO, Hdr);
         Hdr.Free;
+        { V0.8.3：记录明确失败原因，供 finally 决定是否保留"失败摘要"会话 }
+        Sess.LastError := '接收端未设置传输密码，无法加密传输';
+        Sess.FailedCount := 1;
         SessionLog(Sess, 'HELLO', '失败', '', 0, '', Encrypted, '', '', '',
           '', '接收端未设置传输密码', llError);
         AContext.Connection.Disconnect;
@@ -832,6 +841,56 @@ begin
     Sess.FinishedAt := Now;
     Sess.SpeedBps := 0;
     AContext.Data := nil;
+
+    { V0.8.3：空会话（无 PLAN/META 条目）分两类处理，取代 V0.8.1 的一刀切删除：
+      1) 有明确失败原因（密码不一致 / 接收端未设密码 / 协议拒绝等，LastError<>''）：
+         保留一条"失败摘要"会话，让接收端用户能直观看到"有对端尝试发送但失败"，
+         无需翻 CSV 日志；同「对端 IP + 失败原因」去重合并，发送端多次重试只
+         刷新同一条的时间/次数，不会堆满重名条目（保留 V0.8.1 的原始目标）。
+         失败摘要 ItemCount=0、Active=False，仍不参与完成提示/进度统计。
+      2) 无失败原因（连上即断、端口探测等）：仍删除，避免空会话刷屏。
+      注意：GRecvSessions.Remove 会释放 Sess（TObjectList.OwnsObjects=True），
+      因此本段放在所有对 Sess 的字段访问之后，Remove 后不再引用 Sess。 }
+    if (Sess.ItemCount = 0) and (not Sess.HasPlan) then
+    begin
+      GRecvLock.Enter;
+      try
+        MarkRemove := False;
+        if Sess.LastError <> '' then
+        begin
+          Dup := nil;
+          for J := 0 to GRecvSessions.Count - 1 do
+          begin
+            Other := GRecvSessions[J];
+            if (Other <> Sess) and (Other.ItemCount = 0) and
+               (not Other.HasPlan) and (Other.FailedCount > 0) and
+               SameText(Other.Peer, Sess.Peer) and
+               SameText(Other.LastError, Sess.LastError) then
+            begin
+              Dup := Other;
+              Break;
+            end;
+          end;
+          if Dup <> nil then
+          begin
+            // 同类失败已存在：刷新时间与累计次数，删除本次重复空会话
+            Dup.LastUpdate := Now;
+            Dup.FinishedAt := Now;
+            Inc(Dup.FailedCount);
+            MarkRemove := True;
+          end;
+          // 否则这是首条失败摘要：原样保留 Sess，其 LastError 已由拒绝分支写入
+        end
+        else
+          // 无明确失败原因：连上即断/探测，删除
+          MarkRemove := True;
+
+        if MarkRemove then
+          GRecvSessions.Remove(Sess);
+      finally
+        GRecvLock.Leave;
+      end;
+    end;
     // 会话结束后必须主动断开：Indy 的 OnExecute 返回后，只要连接仍标记为
     // Connected，服务线程就会立刻再次回调 OnExecute，把 socket 里残留的
     // 数据当成新帧读出，产生大量伪会话（日志被刷爆，会话列表错乱）。

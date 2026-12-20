@@ -9,11 +9,11 @@
 interface
 
 uses
-  Winapi.Windows, Winapi.Messages, Winapi.ShellAPI, System.SysUtils,
+  Winapi.Windows, Winapi.Messages, Winapi.ShellAPI, Winapi.CommCtrl, System.SysUtils,
   System.Classes, System.IOUtils, System.Generics.Collections, System.SyncObjs, Vcl.Graphics,
   Vcl.Controls, Vcl.Forms, Vcl.Dialogs, Vcl.StdCtrls, Vcl.ComCtrls,
   Vcl.ExtCtrls, Vcl.Menus, Vcl.Clipbrd, IdContext, IdCustomHTTPServer, IdTCPServer,
-  IdHTTPServer, uModels, uLog, uProtocol, IdBaseComponent, IdComponent,
+  IdHTTPServer, uModels, uLog, uProtocol, uToast, IdBaseComponent, IdComponent,
   IdCustomTCPServer, Vcl.Buttons;
 
 type
@@ -36,10 +36,7 @@ type
     cbxTarget: TComboBox;
     lblTargetPort: TLabel;
     edtTargetPort: TEdit;
-    chkEncrypt: TCheckBox;
-    lblPassword: TLabel;
-    edtPassword: TEdit;
-    btnShowPwd: TButton;
+    lblCryptoHint: TLabel;              // V0.8.1：加密统一在设置页配置的说明
     btnSend: TButton;
     btnStop: TButton;
     pnlSendBody: TPanel;
@@ -63,6 +60,10 @@ type
     pnlRecvTree: TPanel;
     lblRecvTree: TLabel;
     chkEnableWeb: TCheckBox;
+    chkTaskbarProgress: TCheckBox;
+    grpDonePrompt: TGroupBox;
+    rbPromptToast: TRadioButton;
+    rbPromptDialog: TRadioButton;
     lblWebInfo: TLabel;
     pnlRecvTop: TPanel;
     pnlLogTop: TPanel;
@@ -192,7 +193,6 @@ type
     procedure tvSendExpanded(Sender: TObject; Node: TTreeNode);
     procedure tvSendCollapsed(Sender: TObject; Node: TTreeNode);
     procedure tvSendDblClick(Sender: TObject);
-    procedure chkEncryptClick(Sender: TObject);
     procedure chkCryptoDefaultClick(Sender: TObject);
     procedure lvRecvSelectItem(Sender: TObject; Item: TListItem;
       Selected: Boolean);
@@ -216,7 +216,6 @@ type
     procedure tmrChartTimer(Sender: TObject);
     procedure pbChartPaint(Sender: TObject);
     procedure chkLimitClick(Sender: TObject);
-    procedure TogglePasswordVisible(Sender: TObject);
     procedure btnSetShowPwdClick(Sender: TObject);
     procedure edtInfoClick(Sender: TObject);
     procedure cbxInfoKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
@@ -227,6 +226,15 @@ type
   private
     FSendCountCache: Integer;
     FWasRunning: Boolean;
+    FLastSendRun: Int64;                     // 最近一次发送批次序号（进度只统计该批次）
+    FWasReceiving: Boolean;                  // 接收完成跃迁检测（页签提醒）
+    FSendTabAlert: Boolean;                  // 发送页有新完成项且用户不在该页
+    FRecvTabAlert: Boolean;                  // 接收页有新完成项且用户不在该页
+    FSendTabCaption: string;                 // 原始页签名（提醒后恢复）
+    FRecvTabCaption: string;
+    FLastPartCleanup: DWORD;                 // .lfpart 清理节流
+    FLastBarState: Integer;                  // 任务栏进度状态缓存，避免重复 COM 调用
+    FLastBarPct: Integer;
     FLocalIPs: string;
     { --- 发送树（需求③：按文件夹分支显示，可折叠展开） --- }
     FItemNodes: TList<TTreeNode>;              // 队列下标 → 叶子节点
@@ -326,15 +334,23 @@ type
     procedure FillLogRow(Li: TListItem; const R: TLogRec);
     procedure ApplySendButtonsState;
     procedure ApplyServiceState(AWhich: Integer = 0); // 0=两者 1=仅接收 2=仅网页
+    procedure MarkTabAlert(APage: TTabSheet; const AMark: string = '');
+    procedure DoDonePrompt(const AMsg: string; AKind: TToastKind);
+    procedure CleanupEmptyPartDirs;
+    procedure UpdateTaskbarProgress(AState, APct: Integer);
     procedure LoadToControls;
     procedure FillHostCombo;
-    procedure ApplyCryptoEnabled;
     procedure ApplyBandwidthEnabled;
+    procedure ApplyCryptoEnabled;
     procedure SaveFromControls;
     function ConfirmRunningGuard: Boolean;
   public
     { 供界面自测与外部调用：折叠/恢复接收目录树（双击 splitter 也走这里） }
     procedure ToggleRecvTree;
+    { 批次进度基准（新批次启动时由 btnSendClick 更新） }
+    procedure SetActiveSendRun(ARun: Int64);
+    { 页签完成提醒（转发到内部 MarkTabAlert，便于自动测试） }
+    procedure ShowTabAlert(APage: TTabSheet);
   private
     procedure FitStatusPanels;
     procedure AppMessage(var Msg: TMsg; var Handled: Boolean);
@@ -349,7 +365,7 @@ implementation
 
 uses
   uReceiver, uSender, uWebBridge, uAddTask, IdStack, System.UITypes,
-  uMachineInfo, uToast;
+  uMachineInfo, uTaskbarProgress;
 
 { ListView 扩展样式：双缓冲（避免整行重绘时的闪烁） }
 const
@@ -388,8 +404,20 @@ begin
   ForceDirectories(GSettings.LogDir);
   LoadToControls;
   DragAcceptFiles(Handle, True);
+  { V0.8：恢复原生 TPageControl 渲染，不再 OwnerDraw。
+    原生页签无法单独设字体/颜色，提醒改用 Caption 文字标记（见 MarkTabAlert），
+    观感与系统其它控件完全一致，也不会出现文字被裁切。 }
   FSendCountCache := -1;
   FWasRunning := False;
+  SetActiveSendRun(GSendRunSeq);
+  FWasReceiving := False;
+  FSendTabAlert := False;
+  FRecvTabAlert := False;
+  FSendTabCaption := tsSend.Caption;
+  FRecvTabCaption := tsRecv.Caption;
+  FLastPartCleanup := GetTickCount;
+  FLastBarState := -1;
+  FLastBarPct := -1;
   FNeedRebuild := False;
   FInRebuild := False;
   InitTreeStructs;
@@ -421,7 +449,6 @@ begin
   // 替换本身是原子的，不再创建任何 TCustomControl 派生控件。
   pbChart.Visible := False;
   imgChart.Visible := True;
-  ApplyCryptoEnabled; // 密码框是否可用，取决于"加密传输"勾选
   { V0.7：启动时不再枚举网卡。原来这里用 GStack.LocalAddresses，
     设置页 RefreshMachineInfo 又用 GetAdaptersInfo，等于枚举两遍。
     现在合并到首次进入设置页的一次 GetMachineInfo 中，并顺便得到 FLocalIPs。 }
@@ -796,8 +823,6 @@ begin
   chkCryptoDefault.Checked := GSettings.EnableCrypto;
   edtSaveDir.Text := GSettings.SaveDir;
   edtTargetPort.Text := GSettings.TcpPort.ToString;
-  chkEncrypt.Checked := GSettings.EnableCrypto;
-  edtPassword.Text := GSettings.Password;
   { V0.7：CheckBox.Checked 赋值会触发 OnClick，启动时不要因此启动网页服务。
     临时摘掉事件，恢复后再由用户进入设置页按需启动。 }
   chkEnableWeb.OnClick := nil;
@@ -811,9 +836,12 @@ begin
   edtSendLimit.Text := GSettings.SendLimitKB.ToString;
   chkLimitRecv.Checked := GSettings.RecvLimitKB > 0;
   edtRecvLimit.Text := GSettings.RecvLimitKB.ToString;
+  chkTaskbarProgress.Checked := GSettings.TaskbarProgress;
+  rbPromptToast.Checked := GSettings.DonePromptMode = 0;
+  rbPromptDialog.Checked := GSettings.DonePromptMode = 1;
   ApplyBandwidthEnabled;
+  ApplyCryptoEnabled;  // V0.8.3：读入设置后同步密码框/显示按钮的启用态
   FillHostCombo;
-  ApplyCryptoEnabled;
 end;
 
 procedure TMainForm.FillHostCombo;
@@ -844,31 +872,6 @@ begin
   end;
 end;
 
-procedure TMainForm.ApplyCryptoEnabled;
-begin
-  // 关掉加密时密码框不可编辑（灰显），避免用户误以为密码生效
-  edtPassword.Enabled := chkEncrypt.Checked;
-  edtPasswordDefault.Enabled := chkCryptoDefault.Checked;
-end;
-
-{ V0.4：密码显示/隐藏。按钮在 DFM 设计期创建，放在密码框右侧独立占位，
-  输入框宽度已缩短，按钮不再压住密码文字。 }
-procedure TMainForm.TogglePasswordVisible(Sender: TObject);
-begin
-  if edtPassword.PasswordChar = '*' then
-  begin
-    edtPassword.PasswordChar := #0;
-    btnShowPwd.Caption := 'H';
-    btnShowPwd.Hint := '点击隐藏密码';
-  end
-  else
-  begin
-    edtPassword.PasswordChar := '*';
-    btnShowPwd.Caption := 'V';
-    btnShowPwd.Hint := '点击显示密码（按钮位于密码框右侧）';
-  end;
-end;
-
 { 带宽限制：未勾选"限制"时输入框灰显，避免误以为 0 之外的数字生效 }
 procedure TMainForm.ApplyBandwidthEnabled;
 begin
@@ -881,9 +884,20 @@ begin
   ApplyBandwidthEnabled;
 end;
 
-procedure TMainForm.chkEncryptClick(Sender: TObject);
+{ V0.8.3：加密设置只在设置页维护；发送页不再有独立加密勾选和密码框。
+  勾选态同时联动密码输入框与"显示密码"按钮：取消勾选时两者一起灰显，
+  避免用户误以为密码仍生效，也避免对灰显密码误点显示按钮。 }
+procedure TMainForm.ApplyCryptoEnabled;
 begin
-  ApplyCryptoEnabled;
+  edtPasswordDefault.Enabled := chkCryptoDefault.Checked;
+  btnSetShowPwd.Enabled := chkCryptoDefault.Checked;
+  // 取消勾选时若密码正处于明文显示，恢复掩码并复位按钮，避免密码在"加密已关"状态下裸露
+  if (not chkCryptoDefault.Checked) and (edtPasswordDefault.PasswordChar = #0) then
+  begin
+    edtPasswordDefault.PasswordChar := '*';
+    btnSetShowPwd.Caption := 'V';
+    btnSetShowPwd.Hint := '点击显示密码（按钮位于密码框右侧）';
+  end;
 end;
 
 procedure TMainForm.chkCryptoDefaultClick(Sender: TObject);
@@ -908,6 +922,9 @@ begin
   GSettings.RecvLimitKB := 0;
   if chkLimitRecv.Checked then
     GSettings.RecvLimitKB := StrToIntDef(Trim(edtRecvLimit.Text), 0);
+  GSettings.TaskbarProgress := chkTaskbarProgress.Checked;
+  if rbPromptDialog.Checked then GSettings.DonePromptMode := 1
+  else GSettings.DonePromptMode := 0;
 end;
 
 function TMainForm.ConfirmRunningGuard: Boolean;
@@ -1145,18 +1162,21 @@ begin
     MessageDlg('端口必须为 1~65535。', TMsgDlgType.mtWarning, [TMsgDlgBtn.mbOK], 0);
     Exit;
   end;
-  if chkEncrypt.Checked and (edtPassword.Text = '') then
+  { V0.8.1：加密开关与密码统一取自设置页（GSettings），发送页不再单独配置。 }
+  if GSettings.EnableCrypto and (GSettings.Password = '') then
   begin
-    MessageDlg('启用加密传输时必须填写密码。', TMsgDlgType.mtWarning, [TMsgDlgBtn.mbOK], 0);
+    MessageDlg('设置页已启用加密传输但未填写密码，请到设置页填写后再发送。',
+      TMsgDlgType.mtWarning, [TMsgDlgBtn.mbOK], 0);
     Exit;
   end;
-  if not StartSendTask(Host, Port, edtPassword.Text, chkEncrypt.Checked) then
+  if not StartSendTask(Host, Port, GSettings.Password, GSettings.EnableCrypto) then
   begin
     ToastShow('没有待发送的文件（或任务已在运行）。');
     Exit;
   end;
+  SetActiveSendRun(GSendRunSeq);
   LogSimple('SEND', '批次开始', Format('目标=%s:%d 加密=%s',
-    [Host, Port, BoolToCn(chkEncrypt.Checked)]));
+    [Host, Port, BoolToCn(GSettings.EnableCrypto)]));
   // 需求⑩：记录成功使用过的目标地址，供下次下拉选择
   AddHostHistory(Host);
   FillHostCombo;
@@ -1316,8 +1336,6 @@ begin
     Exit;
   end;
   SaveSettings;
-  edtPassword.Text := GSettings.Password;
-  chkEncrypt.Checked := GSettings.EnableCrypto;
   edtTargetPort.Text := GSettings.TcpPort.ToString;
   ApplyServiceState; // 端口等变化后重启服务
   LogSimple('APP', '设置保存', Format('TCP=%d WEB=%d 分块=%d 重试=%d 加密=%s',
@@ -1360,6 +1378,8 @@ procedure TMainForm.AppMessage(var Msg: TMsg; var Handled: Boolean);
 var
   Pt: TPoint;
 begin
+  { V0.8.1：常驻 Toast 改为「点击提示条关闭」，不再需要全局 Esc 消息钩子，
+    主窗体消息处理器恢复单一职责（仅处理 Splitter 双击）。 }
   if Msg.message = WM_LBUTTONDBLCLK then
   begin
     if (splRecv = nil) or (splRecv.Parent = nil) then Exit;
@@ -1653,6 +1673,23 @@ end;
 { 需求⑭：切换到其他选项卡后关闭实时曲线，避免持续占用资源 }
 procedure TMainForm.pgcMainChange(Sender: TObject);
 begin
+  { 用户已看到对应页签，清除提醒文字标记，还原原生标题 }
+  if pgcMain.ActivePage = tsSend then
+  begin
+    FSendTabAlert := False;
+    tsSend.Caption := FSendTabCaption;
+    { V0.8.1：同步重置跃迁状态机为真实运行状态。否则点开页签时若完成跃迁
+      已发生，FWasRunning 残留 True，用户离开后新任务结束可能漏提醒/误提醒。 }
+    FWasRunning := SendTaskRunning;
+  end;
+  if pgcMain.ActivePage = tsRecv then
+  begin
+    FRecvTabAlert := False;
+    tsRecv.Caption := FRecvTabCaption;
+    { 进入接收页视为"已看到全部接收状态"：重置为未检测态。
+      若此刻仍有真实会话在传输，下一 tick 会重新由无到有给出提醒。 }
+    FWasReceiving := False;
+  end;
   { V0.7：按需触发——进入设置页才采集本机信息并启动网页端；
     进入接收页才启动 TCP 接收服务；启动时不启动任何监听。 }
   if pgcMain.ActivePage = tsSettings then
@@ -1667,6 +1704,98 @@ begin
     采样在其他页签下继续记录，返回本页时重绘已积累的曲线。 }
   if pgcMain.ActivePage = tsChart then
     pbChartPaint(imgChart);
+end;
+
+{ V0.8 原生页签提醒：
+  原生 TPageControl/TTabControl 没有"单个页签改字体/颜色"的属性或消息
+  （TCM_SETITEM 只能改文字、状态、图标），所以放弃 OwnerDraw，
+  改用原生支持的 Caption 文字标记提醒：发送端【已完成】/接收端【传输中】。
+  不使用任何圆点/emoji；用户切到该页时由 pgcMainChange 还原原标题。 }
+procedure TMainForm.MarkTabAlert(APage: TTabSheet; const AMark: string);
+var
+  Mark: string;
+begin
+  Mark := AMark;
+  if Mark = '' then
+  begin
+    if APage = tsSend then Mark := '【已完成】'
+    else if APage = tsRecv then Mark := '【传输中】'
+    else Exit;
+  end;
+  if pgcMain.ActivePage = APage then Exit;   // 当前页不提醒
+  if APage = tsSend then
+  begin
+    if FSendTabAlert then Exit;              // 已提醒，不重复
+    FSendTabAlert := True;
+    tsSend.Caption := FSendTabCaption + ' ' + Mark;
+  end
+  else if APage = tsRecv then
+  begin
+    tsRecv.Caption := FRecvTabCaption + ' ' + Mark;
+    FRecvTabAlert := True;                   // 开始/完成可再次标记
+  end
+  else Exit;
+end;
+
+{ V0.8：按设置选择完成任务提示方式。
+  0 = Toast 常驻轻提示（点击提示条关闭，不自动消失，避免用户没看到）；
+  1 = 弹窗 MessageBox（需手动点确定）。 }
+procedure TMainForm.DoDonePrompt(const AMsg: string; AKind: TToastKind);
+var
+  DlgType: TMsgDlgType;
+begin
+  if GSettings.DonePromptMode = 1 then
+  begin
+    case AKind of
+      tkWarning: DlgType := TMsgDlgType.mtWarning;
+      tkError:   DlgType := TMsgDlgType.mtError;
+      tkSuccess: DlgType := TMsgDlgType.mtInformation;
+    else
+      DlgType := TMsgDlgType.mtInformation;
+    end;
+    MessageDlg(AMsg, DlgType, [TMsgDlgBtn.mbOK], 0);
+  end
+  else
+    ToastPersistent(AMsg, AKind);
+end;
+
+{ 进度暂存目录只在里面没有任何文件（含子目录中的 .part）时删除，
+  避免误删正在续传的任务；有文件则原样保留。 }
+procedure TMainForm.CleanupEmptyPartDirs;
+var
+  Root: string;
+  Files: TArray<string>;
+begin
+  Root := Trim(edtSaveDir.Text);
+  if Root = '' then Exit;
+  Root := TPath.Combine(Root, '.lfpart');
+  if not DirectoryExists(Root) then Exit;
+  try
+    Files := SafeGetFiles(Root, True);
+    if Length(Files) = 0 then
+      TDirectory.Delete(Root, True);
+  except
+    { 清理失败不影响传输，下一次再试 }
+  end;
+end;
+
+procedure TMainForm.SetActiveSendRun(ARun: Int64);
+begin
+  FLastSendRun := ARun;
+end;
+
+procedure TMainForm.ShowTabAlert(APage: TTabSheet);
+begin
+  MarkTabAlert(APage);
+end;
+
+procedure TMainForm.UpdateTaskbarProgress(AState, APct: Integer);
+begin
+  if (FLastBarState = AState) and
+     ((AState <> TBPF_NORMAL) or (FLastBarPct = APct)) then Exit;
+  FLastBarState := AState;
+  FLastBarPct := APct;
+  TaskbarProgress(Handle, AState, APct);
 end;
 
 procedure TMainForm.btnExitAppClick(Sender: TObject);
@@ -1691,6 +1820,7 @@ var
   AnySending: Boolean;
   SendVerifying: Boolean;
   RecvActiveCount: Integer;
+  RecvHasRealItems: Boolean;               // V0.8.1：是否存在有实际条目的接收会话（空会话不触发完成提示）
   RecvVerifying: Boolean;
   RecvVerifyPct: Integer;
   I: Integer;
@@ -1708,6 +1838,9 @@ var
   MaxVerifyPct: Integer;
   BaseDoneFiles, BaseItems: Integer;
   RecvComplete: Boolean;
+  SendItemCount, SendDoneItems: Integer;
+  TargetRun: Int64;
+  UseRun: Boolean;
 begin
   RefreshSendTree;
   RefreshRecvList;
@@ -1715,22 +1848,45 @@ begin
   RefreshLogList;
 
   // 发送侧统计（总字节 / 已完成字节 / 瞬时速度）
+  // 本次修复：只统计"最近一次发送批次"的文件。旧批次已完成的项目不再参与，
+  // 否则连续发多个任务后再发新任务时，分母会混入旧任务，最终进度不正确。
   SendTotal := 0;
   SendDone := 0;
   SendSpd := 0;
+  SendItemCount := 0;
+  SendDoneItems := 0;
   AnySending := False;
   SendVerifying := False;
   GSendLock.Enter;
   try
+    TargetRun := FLastSendRun;
+    UseRun := False;
+    if TargetRun > 0 then
+      for I := 0 to GSendItems.Count - 1 do
+      begin
+        It := GSendItems[I];
+        if (not It.IsDir) and (It.RunSeq = TargetRun) then
+        begin
+          UseRun := True;
+          Break;
+        end;
+      end;
+    if not UseRun then TargetRun := -1; // 兼容旧条目 / 列表被清空后的显示
+
     for I := 0 to GSendItems.Count - 1 do
     begin
       It := GSendItems[I];
       if It.IsDir then Continue;
+      if (TargetRun >= 0) and (It.RunSeq <> TargetRun) then Continue;
+      // 失败/跳过项不计入当前批次分母，避免永远停在 99.9%
+      if It.State in [istFailed, istSkipped] then Continue;
+      Inc(SendItemCount, 1);
       Inc(SendTotal, It.Size);
       if It.BytesDone >= It.Size then
         Inc(SendDone, It.Size)
-      else
+      else if It.BytesDone > 0 then
         Inc(SendDone, It.BytesDone);
+      if It.State = istDone then Inc(SendDoneItems, 1);
       if It.State = istSending then
       begin
         AnySending := True;
@@ -1751,6 +1907,7 @@ begin
   RecvDone := 0;
   RecvSpd := 0;
   RecvActiveCount := 0;
+  RecvHasRealItems := False;
   RecvVerifying := False;
   RecvVerifyPct := 0;
   AnyVerifying := False;
@@ -1779,6 +1936,9 @@ begin
       for I := 0 to GRecvSessions.Count - 1 do
       begin
         S := GRecvSessions[I];
+        { V0.8.1：只有收到实际条目/清单的会话才算真实传输，
+          空会话（密码拒绝等）不参与完成提醒。 }
+        if (S.ItemCount > 0) or S.HasPlan then RecvHasRealItems := True;
         TaskId := S.TaskId;
         if TaskId = '' then TaskId := S.SessionId;
         if not TaskTotals.ContainsKey(TaskId) then
@@ -1797,7 +1957,10 @@ begin
         if S.DoneCount > TaskDoneFiles[TaskId] then TaskDoneFiles[TaskId] := S.DoneCount;
         if S.ItemCount > TaskItems[TaskId] then TaskItems[TaskId] := S.ItemCount;
         if S.StartedAt > TaskLatest[TaskId] then TaskLatest[TaskId] := S.StartedAt;
-        if S.Active and (not S.Interrupted) then
+        { V0.8.1：空会话（密码拒绝/连上即断，无任何条目）不计入活动会话，
+          避免它短暂 Active 时被误判为"其他端开始发送"。 }
+        if S.Active and (not S.Interrupted) and
+           ((S.ItemCount > 0) or S.HasPlan) then
         begin
           TaskActive[TaskId] := TaskActive[TaskId] + 1;
           RecvSpd := RecvSpd + S.SpeedBps;
@@ -1863,36 +2026,49 @@ begin
     GRecvLock.Leave;
   end;
 
+  { 本次修复：所有百分比一律"截断到 0.1%"而不是四舍五入。
+    99.96% 必须显示 99.9%，绝不能提前显示 100%；只有全部文件状态为完成、
+    且没有校验在途时，才允许 100%。 }
   SendPct := 0;
   if SendTotal > 0 then SendPct := SendDone * 100.0 / SendTotal;
   if SendPct > 100 then SendPct := 100;
-  // 数据字节发满不等于任务完成：只要还有文件在等对端 SHA-256，进度封在 99%。
-  if (SendTotal > 0) and (SendDone >= SendTotal) and SendVerifying then
-    SendPct := 99;
+  if (SendItemCount > 0) and (SendDoneItems = SendItemCount) and
+     (not SendVerifying) then
+    SendPct := 100                       // 真完成，含全 0 字节文件的批次
+  else if SendPct >= 99.9 then
+    SendPct := 99.9;                     // 未完成永远封顶 99.9%
+  SendPct := Trunc(SendPct * 10 + 1E-7) / 10.0;  // 截断，不 Round
+
   RecvPct := 0;
   RecvComplete := (BaseItems > 0) and (BaseDoneFiles >= BaseItems);
-  if RecvTotal > 0 then
-  begin
-    RecvPct := RecvDone * 100.0 / RecvTotal;
-    if RecvPct > 100 then RecvPct := 100;
-    // 文件字节收满但终验/落盘未完成，或仍有文件失败/未完成，都不能提前显示 100%。
-    if RecvDone >= RecvTotal then
-    begin
-      if RecvComplete and (not RecvVerifying) then
-        RecvPct := 100
-      else
-        RecvPct := 99;
-    end;
-  end
-  else if (BaseItems > 0) and RecvComplete and (not RecvVerifying) then
-    RecvPct := 100; // 全是 0 字节文件时，以文件完成数判定
+  if RecvTotal > 0 then RecvPct := RecvDone * 100.0 / RecvTotal;
+  if RecvPct > 100 then RecvPct := 100;
+  if RecvComplete and (not RecvVerifying) then
+    RecvPct := 100
+  else if RecvPct >= 99.9 then
+    RecvPct := 99.9;
+  RecvPct := Trunc(RecvPct * 10 + 1E-7) / 10.0;
 
-  // 进度条：使用 DFM 设计期 VCL 原生控件，只显示填充比例，不显示百分比数字。
-  pgbSend.Position := Round(SendPct * 10);
-  pgbRecv.Position := Round(RecvPct * 10);
-  // 数值标签：直接显示整数百分比（最小代价，无自绘控件）
-  lblSendPct.Caption := Format('%.0f%%', [SendPct]);
-  lblRecvPct.Caption := Format('%.0f%%', [RecvPct]);
+  // 进度条与数值标签：同一截断值，保证"条"和"字"永远一致（DFM 原生控件）
+  pgbSend.Position := Trunc(SendPct * 10 + 1E-7);
+  pgbRecv.Position := Trunc(RecvPct * 10 + 1E-7);
+  lblSendPct.Caption := Format('%.1f%%', [SendPct]);
+  lblRecvPct.Caption := Format('%.1f%%', [RecvPct]);
+
+  { 任务栏按钮进度：优先显示发送，其次接收；仅校验时走不确定进度 }
+  if chkTaskbarProgress.Checked then
+  begin
+    if (SendTaskRunning or AnySending) and (SendTotal > 0) then
+      UpdateTaskbarProgress(TBPF_NORMAL, Trunc(SendPct))
+    else if (RecvActiveCount > 0) and (RecvTotal > 0) then
+      UpdateTaskbarProgress(TBPF_NORMAL, Trunc(RecvPct))
+    else if RecvVerifying or SendVerifying then
+      UpdateTaskbarProgress(TBPF_INDETERMINATE, 0)
+    else
+      UpdateTaskbarProgress(TBPF_NOPROGRESS, 0);
+  end
+  else
+    UpdateTaskbarProgress(TBPF_NOPROGRESS, 0);
 
   // 速度 / 总进度（V0.3：发送、接收速度分开显示，需求⑩）
   if (SendTaskRunning or AnySending) and (SendSpd > 0) then
@@ -1928,7 +2104,45 @@ begin
   else if FWasRunning then
   begin
     FWasRunning := False;
+    if pgcMain.ActivePage <> tsSend then
+    begin
+      MarkTabAlert(tsSend, '【已完成】');
+      DoDonePrompt('发送任务已完成，请查看发送页的结果。', tkSuccess);
+    end;
     LogSimple('SEND', '批次结束', '发送线程已退出（是否全部成功请查看各任务状态与失败数）');
+  end;
+
+  { V0.8.1：接收提醒只针对"真实传输"（有清单/有条目），空会话（密码不一致
+    被拒、连上即断）不再触发"检测到发送"和"接收完成"两条提示。
+    统计 RecvActiveCount 时已跳过空会话（见上方 TaskActive 聚合处），
+    这里再加一道 ItemCount 判定，双保险。 }
+  if RecvActiveCount > 0 then
+  begin
+    if not FWasReceiving then
+    begin
+      if pgcMain.ActivePage <> tsRecv then
+      begin
+        MarkTabAlert(tsRecv, '【传输中】');   // 其他端开始发送
+        DoDonePrompt('检测到其他端开始发送文件，请查看接收页。', tkInfo);
+      end;
+    end;
+    FWasReceiving := True;
+  end
+  else if FWasReceiving then
+  begin
+    FWasReceiving := False;
+    if (pgcMain.ActivePage <> tsRecv) and RecvHasRealItems then
+    begin
+      MarkTabAlert(tsRecv, '【已完成】');     // 接收完成（仅真实传输）
+      DoDonePrompt('文件接收已完成，请查看接收页。', tkSuccess);
+    end;
+  end;
+
+  { 传输结束后清理已空的 .lfpart 暂存目录（5 秒节流） }
+  if GetTickCount - FLastPartCleanup > 5000 then
+  begin
+    FLastPartCleanup := GetTickCount;
+    CleanupEmptyPartDirs;
   end;
 
   if Scanning then
@@ -2448,7 +2662,11 @@ begin
   begin
     // 连接建立后没收到 PLAN/条目就断开：不能显示成"已完成（0 项）"，
     // 否则用户会误以为任务成功；它也不参与总进度（见 RefreshStats）。
-    if S.FailedCount > 0 then
+    // V0.8.3：有明确失败原因（如密码不一致）时显示原因，便于接收端直接排障；
+    // 状态列空间有限，截断到 40 字符，完整原因仍可在 CSV 日志查看。
+    if (S.LastError <> '') and (S.FailedCount > 0) then
+      Result := '失败：' + Copy(S.LastError, 1, 40)
+    else if S.FailedCount > 0 then
       Result := '失败（0 个文件，未传输）'
     else
       Result := '空会话（0 个文件，连接中断）';

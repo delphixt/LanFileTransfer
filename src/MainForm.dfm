@@ -54,14 +54,6 @@ object MainForm: TMainForm
           Hint = #25509#25910#31471' TCP '#31471#21475#65292#40664#35748' 7878'#12290
           Caption = #31471#21475#65306
         end
-        object lblPassword: TLabel
-          Left = 508
-          Top = 12
-          Width = 36
-          Height = 17
-          Hint = #21152#23494#20256#36755#23494#30721#65307#38656#19982#25509#25910#31471#35774#32622#19968#33268#12290
-          Caption = #23494#30721#65306
-        end
         object lblSendHint: TLabel
           Left = 12
           Top = 46
@@ -89,35 +81,13 @@ object MainForm: TMainForm
           TabOrder = 1
           Text = '7878'
         end
-        object chkEncrypt: TCheckBox
-          Left = 428
-          Top = 10
-          Width = 70
+        object lblCryptoHint: TLabel
+          Left = 424
+          Top = 12
+          Width = 268
           Height = 17
-          Hint = #21246#36873#21518#21551#29992' AES-GCM '#21152#23494#20256#36755#65307#23494#30721#20004#31471#24517#39035#19968#33268#12290
-          Caption = #21152#23494#20256#36755
-          TabOrder = 2
-          OnClick = chkEncryptClick
-        end
-        object edtPassword: TEdit
-          Left = 552
-          Top = 8
-          Width = 104
-          Height = 25
-          Hint = #21152#23494#20256#36755#23494#30721#65307#28857#20987#21491#20391' V '#21487#20020#26102#26174#31034#26126#25991#12290
-          PasswordChar = '*'
-          TabOrder = 3
-        end
-        object btnShowPwd: TButton
-          Left = 656
-          Top = 8
-          Width = 24
-          Height = 23
-          Hint = #28857#20987#26174#31034'/'#38544#34255#23494#30721#65307#25353#38062#21472#22312#23494#30721#26694#21491#31471#65292#19981#39069#22806#21344#31354#38388#12290
-          Caption = 'V'
-          TabOrder = 4
-          TabStop = False
-          OnClick = TogglePasswordVisible
+          Hint = #21152#23494#20256#36755#30001#35774#32622#39029#32479#19968#25511#21046#65292#21457#36865#31471#19981#20877#21333#29420#35774#32622#12290
+          Caption = #21152#23494#20256#36755#30001#35774#32622#39029#32479#19968#37197#32622
         end
         object btnSend: TButton
           Left = 700
@@ -1122,6 +1092,42 @@ object MainForm: TMainForm
           Caption = #22797#21046#20840#37096#26412#26426#20449#24687
           TabOrder = 11
           OnClick = btnCopyAllInfoClick
+        end
+      end
+      object chkTaskbarProgress: TCheckBox
+        Left = 488
+        Top = 560
+        Width = 460
+        Height = 22
+        Hint = #24320#21551#21518#32#87#105#110#100#111#119#115#32#20219#21153#26639#22270#26631#19978#26174#31034#21457#36865#47#25509#25910#24635#36827#24230#65307#20851#38381#21017#19981#26174#31034#12290
+        Caption = #22312#20219#21153#26639#22270#26631#26174#31034#20256#36755#36827#24230
+        TabOrder = 12
+      end
+      object grpDonePrompt: TGroupBox
+        Left = 488
+        Top = 505
+        Width = 460
+        Height = 52
+        Caption = #23436#25104#20219#21153#25552#31034
+        TabOrder = 13
+        object rbPromptToast: TRadioButton
+          Left = 14
+          Top = 22
+          Width = 210
+          Height = 22
+          Hint = #84#111#97#115#116#32#36731#25552#31034#65288#28857#20987#25110#25353#32#69#115#99#32#20851#38381#65289#65306#38750#24120#39547#65292#24517#39045#28857#20987#25110#25353#32#69#115#99#32#25165#20851#38381#12290
+          Caption = #84#111#97#115#116#32#36731#25552#31034
+          Checked = True
+          TabOrder = 0
+        end
+        object rbPromptDialog: TRadioButton
+          Left = 232
+          Top = 22
+          Width = 215
+          Height = 22
+          Hint = #24377#31383#25552#31034#65288#77#101#115#115#97#103#101#66#111#120#65289#65306#38656#25163#21160#28857#20987#30830#23450#20851#38381#12290
+          Caption = #24377#31383#25552#31034
+          TabOrder = 1
         end
       end
     end
