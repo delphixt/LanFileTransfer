@@ -1,0 +1,32 @@
+# 编译产物
+*.dcu
+*.o
+*.exe
+*.map
+*.drc
+*.dsk
+*.identcache
+*.bpl
+*.app
+Win32/
+Win64/
+build/
+__history/
+
+# 本机 IDE / 运行配置
+*.dproj.local
+*.lpi
+*.lpk
+*.ini
+
+# 运行期生成
+logs/
+Received/
+*.log
+
+# 与本项目无关的目录 / 备份
+DOUBAO/
+backup/
+tmp_*/
+_tmp*/
+src/__removed_aboutform/
