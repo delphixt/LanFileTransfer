@@ -31,3 +31,6 @@ tmp_*/
 _tmp*/
 src/__removed_aboutform/
 *.miora
+
+# 项目文档仅保留 README，其余 md 不上传
+docs/*.md
