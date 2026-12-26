@@ -1878,8 +1878,11 @@ begin
       It := GSendItems[I];
       if It.IsDir then Continue;
       if (TargetRun >= 0) and (It.RunSeq <> TargetRun) then Continue;
-      // 失败/跳过项不计入当前批次分母，避免永远停在 99.9%
-      if It.State in [istFailed, istSkipped] then Continue;
+      // V0.8.4：只有用户主动跳过的项才排除出分母；失败项必须留在分母中。
+      // 此前把 istFailed 一并排除，文件失败时分母骤缩、进度瞬间跳到 100%/80%，
+      // 自动重试后重新纳入分母且 BytesDone 归零，进度又跌回 30%，来回剧烈跳动。
+      // 失败项留在分母可真实停留在失败位置，绝不虚报完成。
+      if It.State = istSkipped then Continue;
       Inc(SendItemCount, 1);
       Inc(SendTotal, It.Size);
       if It.BytesDone >= It.Size then

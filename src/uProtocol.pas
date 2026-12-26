@@ -39,6 +39,7 @@ const
   CMD_VERIFY = 'VERIFY';      // V0.4：接收端 SHA-256 终验进度（DONE 与 DONE_ACK 之间）
   CMD_BYE = 'BYE';
   CMD_ERROR = 'ERROR';
+  REJECT_CONFIG = 'CONFIG_REJECT'; // V0.8.5：配置类拒绝（加密/密码不一致，重试无意义）
 
 type
   TFrameKind = (fkControl, fkData);
@@ -52,6 +53,8 @@ type
 
   { 异常 }
   EProtocolError = class(Exception);
+  { V0.8.5：两端配置不一致导致的拒绝，发送端应立即终止整批而非逐文件重试 }
+  EConfigReject = class(EProtocolError);
 
   { V0.4：大文件 SHA-256 进度回调（已读取字节数） }
   THashProgressProc = reference to procedure(ADoneBytes: Int64);

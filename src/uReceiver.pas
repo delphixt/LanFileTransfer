@@ -30,6 +30,25 @@ const
 var
   // 序列化终验/落盘，避免发送端重连时新旧会话同时操作同一 .part。
   GRecvFinalLock: TCriticalSection;
+  GLastNonProtoReport: Cardinal = 0; // V0.8.4：非本协议流量汇总日志节流
+
+{ V0.8.4：判断 ReadFrame 的"帧长度非法"是否实为文本协议（HTTP 代理等）误连。
+  本协议帧长度上限 64MB（$04000000），大端首字节 <= $04；首字节为可打印 ASCII
+  或 CR/LF 时，读到的其实是 "CONN"/"GET "/"HTTP" 等文本，非本客户端连接。 }
+function IsTextProtocolProbe(const AMsg: string): Boolean;
+var
+  P: Integer;
+  V: Int64;
+  First: Byte;
+begin
+  Result := False;
+  P := Pos('帧长度非法: ', AMsg);
+  if P < 1 then Exit;
+  V := StrToInt64Def(Trim(Copy(AMsg, P + Length('帧长度非法: '), MaxInt)), -1);
+  if (V < 0) or (V > High(Cardinal)) then Exit;
+  First := Byte(Cardinal(V) shr 24);
+  Result := ((First >= $20) and (First <= $7E)) or (First = $0D) or (First = $0A);
+end;
 
 function SessionOf(AContext: TIdContext): TRecvSession;
 begin
@@ -210,9 +229,12 @@ var
   { V0.8.3：失败空会话去重合并用 }
   Dup, Other: TRecvSession;
   MarkRemove: Boolean;
+  { V0.8.5：只有确认是本协议的合法 HELLO 后，才把会话暴露给界面列表 }
+  InList: Boolean;
 begin
   Key := nil;
   FS := nil;
+  InList := False;
   ThrottleTicks := 0;
   ThrottleBytes := 0;
   Encrypted := False;
@@ -226,18 +248,13 @@ begin
   Sess.LastUpdate := Now;
   Sess.StartedAt := Now;
   AContext.Data := Sess;
-  GRecvLock.Enter;
-  try
-    GRecvSessions.Add(Sess);
-  finally
-    GRecvLock.Leave;
-  end;
 
   IO := AContext.Connection.IOHandler;
   try
     try
       // ---------- HELLO ----------
-      Frame := ReadFrame(IO, 30000);
+      // V0.8.5：首帧超时从 30s 降到 10s，避免非本协议连接长期占用服务线程
+      Frame := ReadFrame(IO, 10000);
       try
         if Frame.Cmd <> CMD_HELLO then
           raise EProtocolError.CreateFmt('期望 HELLO，收到 %s', [Frame.Cmd]);
@@ -253,6 +270,17 @@ begin
           Sess.TaskId := Sess.SessionId + '|' + PeerIP; // 老版本对端没有 task 字段
         Sess.Encrypted := Encrypted;
         SrcPath := '';
+
+        { V0.8.5：首帧已确认为本协议 HELLO，且 Peer 已更正为对端机器名，
+          此时才加入会话列表。本机其他程序打入的 HTTP 代理连接（127.0.0.1）
+          永远到不了这里，因此界面不会再闪现 127.0.0.1 空会话，日志也无风暴。 }
+        GRecvLock.Enter;
+        try
+          GRecvSessions.Add(Sess);
+          InList := True;
+        finally
+          GRecvLock.Leave;
+        end;
 
         // V0.4：同一发送任务重连时，旧连接对象标记为"已中断（可续传）"，
         // 不再参与总进度聚合，也不删除——历史记录仍保留，避免"删会话"与
@@ -277,6 +305,29 @@ begin
           Format('对端=%s 版本=%s 加密=%s',
           [PeerIP, JsonStr(Frame.Header, 'ver', '?'), BoolToCn(Encrypted)]));
 
+        { V0.8.4：加密策略双向一致性校验。此前接收端只信 HELLO 帧的 enc 字段，
+          本机设置页未勾选"默认启用加密传输"时仍按对端要求派生密钥解密，
+          造成"发送端加密、接收端未加密却仍能传输"的安全旁路。 }
+        if Encrypted <> GSettings.EnableCrypto then
+        begin
+          if Encrypted then
+            ErrMsg := '接收端未启用加密传输，拒绝加密连接（请在设置页勾选加密）'
+          else
+            ErrMsg := '接收端已启用加密传输，拒绝明文连接（请发送端启用加密）';
+          Hdr := JsonNew;
+          JsonPutStr(Hdr, 'cmd', CMD_ERROR);
+          JsonPutStr(Hdr, 'code', REJECT_CONFIG);
+          JsonPutStr(Hdr, 'msg', ErrMsg);
+          WriteCtrlFrame(IO, Hdr);
+          Hdr.Free;
+          Sess.LastError := ErrMsg;
+          Sess.FailedCount := 1;
+          SessionLog(Sess, 'HELLO', '失败', '', 0, '', Encrypted, '', '', '',
+            '', ErrMsg, llError);
+          AContext.Connection.Disconnect;
+          Exit;
+        end;
+
         // 密码校验（对端提供 pwdhash 时）
         if JsonStr(Frame.Header, 'pwdhash', '') <> '' then
         begin
@@ -285,6 +336,7 @@ begin
           begin
             Hdr := JsonNew;
             JsonPutStr(Hdr, 'cmd', CMD_ERROR);
+            JsonPutStr(Hdr, 'code', REJECT_CONFIG);
             JsonPutStr(Hdr, 'msg', '密码校验失败：两端密码不一致');
             WriteCtrlFrame(IO, Hdr);
             Hdr.Free;
@@ -306,6 +358,7 @@ begin
       begin
         Hdr := JsonNew;
         JsonPutStr(Hdr, 'cmd', CMD_ERROR);
+        JsonPutStr(Hdr, 'code', REJECT_CONFIG);
         JsonPutStr(Hdr, 'msg', '接收端未设置传输密码，无法加密传输');
         WriteCtrlFrame(IO, Hdr);
         Hdr.Free;
@@ -796,9 +849,27 @@ begin
     except
       on E: Exception do
       begin
+        { V0.8.4：静默忽略非本协议文本流量及无条目的空连接（本机其他程序把本 TCP
+          端口当 HTTP 代理打入 CONNECT/GET 请求，对端显示 127.0.0.1；这类连接多数
+          会直接走 EIdConnClosedGracefully）。不写逐条日志、不设 LastError，避免
+          百万行日志风暴与失败摘要堆积；每 60 秒一条汇总提示排查。 }
+        if IsTextProtocolProbe(E.Message) or
+           (((E is EIdConnClosedGracefully) or
+             SameText(E.Message, '连接已断开') or
+             (Pos('Connection Closed Gracefully', E.Message) > 0)) and
+            (Sess.ItemCount = 0) and (not Sess.HasPlan)) then
+        begin
+          if (GLastNonProtoReport = 0) or
+             (TThread.GetTickCount - GLastNonProtoReport > 60000) then
+          begin
+            GLastNonProtoReport := TThread.GetTickCount;
+            LogSimple('SESSION', '忽略',
+              '检测到非本协议/空连接（疑似 HTTP 代理请求指向本 TCP 端口），已静默拒绝；请检查系统代理设置与端口占用');
+          end;
+        end
         // 对端正常断开（未等 BYE 直接关 socket，例如发送端刚完成最后一帧就退出）
         // 以及 Windows 10053（本端主动断开/对端中止），都不应记成"传输失败"。
-        if (E is EIdConnClosedGracefully) or
+        else if (E is EIdConnClosedGracefully) or
            SameText(E.Message, '连接已断开') or
            (Pos('Connection Closed Gracefully', E.Message) > 0) then
         begin
@@ -851,6 +922,10 @@ begin
       2) 无失败原因（连上即断、端口探测等）：仍删除，避免空会话刷屏。
       注意：GRecvSessions.Remove 会释放 Sess（TObjectList.OwnsObjects=True），
       因此本段放在所有对 Sess 的字段访问之后，Remove 后不再引用 Sess。 }
+    { V0.8.5：未通过 HELLO 的连接从未入列表，不能调 Remove（找不到不会释放对象），
+      直接释放即可；已入列表的走下方去重/删除逻辑（Remove 会释放对象）。 }
+    if InList then
+    begin
     if (Sess.ItemCount = 0) and (not Sess.HasPlan) then
     begin
       GRecvLock.Enter;
@@ -891,6 +966,9 @@ begin
         GRecvLock.Leave;
       end;
     end;
+    end
+    else
+      Sess.Free;
     // 会话结束后必须主动断开：Indy 的 OnExecute 返回后，只要连接仍标记为
     // Connected，服务线程就会立刻再次回调 OnExecute，把 socket 里残留的
     // 数据当成新帧读出，产生大量伪会话（日志被刷爆，会话列表错乱）。

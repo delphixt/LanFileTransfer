@@ -294,6 +294,7 @@ procedure TSendThread.DoHandshake;
 var
   Hdr: TJSONObject;
   Frame: TRecvFrame;
+  ErrMsg: string;
 begin
   { V0.8.1：每次建立连接都用新会话号。连接失败/握手被拒/传输失败重连时，
     旧会话号若复用，接收端会为同一 session 反复建会话，界面出现一堆重名
@@ -315,7 +316,16 @@ begin
   Frame := ReadFrame(FClient.IOHandler, 30000);
   try
     if Frame.Cmd = CMD_ERROR then
-      raise EProtocolError.Create('接收端拒绝: ' + JsonStr(Frame.Header, 'msg'));
+    begin
+      ErrMsg := JsonStr(Frame.Header, 'msg', '接收端拒绝');
+      { V0.8.5：配置类拒绝（加密策略/密码不一致）重试多少次都不会成功，
+        抛 EConfigReject 让上层立即终止整批，避免逐文件重试风暴。 }
+      if SameText(JsonStr(Frame.Header, 'code'), REJECT_CONFIG) or
+         (Pos('拒绝加密连接', ErrMsg) > 0) or (Pos('拒绝明文连接', ErrMsg) > 0) or
+         (Pos('密码校验失败', ErrMsg) > 0) or (Pos('未设置传输密码', ErrMsg) > 0) then
+        raise EConfigReject.Create(ErrMsg);
+      raise EProtocolError.Create('接收端拒绝: ' + ErrMsg);
+    end;
     if Frame.Cmd <> CMD_HELLO_ACK then
       raise EProtocolError.CreateFmt('期望 HELLO_ACK，收到 %s', [Frame.Cmd]);
     if not JsonBool(Frame.Header, 'ok', False) then
@@ -366,7 +376,8 @@ begin
     It.RunSeq := GSendRunSeq;
     It.StartTime := Now;
     It.State := istSending;
-    It.BytesDone := 0;
+    // V0.8.4：重试时不清零已发送字节，META_ACK 会按真实续传偏移校准；
+    // 避免等待 META_ACK 期间进度短暂回退跳变。
     It.Hashing := False;
     It.Verifying := False;
     It.Sha256 := ItemSha;
@@ -703,6 +714,7 @@ var
   It: TSendItem;
   Connected, Ok: Boolean;
   RetryLeft, ConnectTries: Integer;
+  FatalErr: string;
 begin
   try
     // 快照待发送项（引用快照；运行期间 UI 禁用清空/移除，见主窗体）
@@ -738,35 +750,52 @@ begin
         if Aborted then Break;
 
         // 连接（含握手）：失败按重试次数退避重试，而不是立即判失败
-        ConnectTries := 0;
-        while (not Connected) and (ConnectTries <= GSettings.RetryCount) do
-        begin
-          if Aborted then Break;
-          Inc(ConnectTries);
-          if ConnectClient then
+        try
+          ConnectTries := 0;
+          while (not Connected) and (ConnectTries <= GSettings.RetryCount) do
           begin
-            try
-              DoHandshake;
-              Connected := True;
-              // 每个新连接都必须重发完整 PLAN：重连后接收端是新会话，
-              // 否则它只能从 META 逐条补树，既没有完整分母也无法正确聚合进度。
-              FPlanSent := False;
-              SendPlan(Items);
-              FThrottleTicks := 0;
-              FThrottleBytes := 0;
-            except
-              on E: Exception do
-              begin
-                LogSimple('HELLO', '失败', '握手失败: ' + E.Message);
-                try
-                  FClient.Disconnect;
-                except
+            if Aborted then Break;
+            Inc(ConnectTries);
+            if ConnectClient then
+            begin
+              try
+                DoHandshake;
+                Connected := True;
+                // 每个新连接都必须重发完整 PLAN：重连后接收端是新会话，
+                // 否则它只能从 META 逐条补树，既没有完整分母也无法正确聚合进度。
+                FPlanSent := False;
+                SendPlan(Items);
+                FThrottleTicks := 0;
+                FThrottleBytes := 0;
+              except
+                on E: EConfigReject do
+                begin
+                  LogSimple('HELLO', '配置拒绝', E.Message, llError);
+                  try
+                    FClient.Disconnect;
+                  except
+                  end;
+                  raise;
+                end;
+                on E: Exception do
+                begin
+                  LogSimple('HELLO', '失败', '握手失败: ' + E.Message);
+                  try
+                    FClient.Disconnect;
+                  except
+                  end;
                 end;
               end;
             end;
+            if (not Connected) and (ConnectTries <= GSettings.RetryCount) then
+              Sleep(2000);
           end;
-          if (not Connected) and (ConnectTries <= GSettings.RetryCount) then
-            Sleep(2000);
+        except
+          on E: EConfigReject do
+          begin
+            FatalErr := E.Message;
+            Break; // V0.8.5：配置不匹配，终止整批，不再逐文件重连
+          end;
         end;
 
         if Aborted then Break;
@@ -814,6 +843,26 @@ begin
       end;
     end;
 
+    { V0.8.5：配置类拒绝时把剩余待发送项统一置为失败并附明确原因，
+      避免任务卡在"等待发送"或产生逐文件握手风暴。 }
+    if FatalErr <> '' then
+    begin
+      GSendLock.Enter;
+      try
+        for It in Items do
+          if It.State = istPending then
+          begin
+            It.State := istFailed;
+            It.ErrorMsg := FatalErr;
+            It.EndTime := Now;
+          end;
+      finally
+        GSendLock.Leave;
+      end;
+      LogSimple('SEND', '配置拒绝',
+        '已终止整批（请两端统一加密与密码设置）: ' + FatalErr, llError);
+    end;
+
     if Connected and not Aborted then
       DisconnectClient
     else
@@ -859,6 +908,14 @@ begin
     end;
     if N = 0 then Exit;
     NextSendRun;  // 新批次序号；UI 只统计本批次，旧任务不再影响新任务进度
+    // V0.8.4：整批待发送项在启动时统一固定 RunSeq，避免统计集合在传输中途变化
+    GSendLock.Enter;
+    try
+      for It in GSendItems do
+        if It.State = istPending then It.RunSeq := GSendRunSeq;
+    finally
+      GSendLock.Leave;
+    end;
     FRunning := True;
   finally
     RunLock.Leave;
